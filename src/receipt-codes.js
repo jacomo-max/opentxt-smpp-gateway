@@ -17,8 +17,8 @@ const parse = (raw) => {
   return out;
 };
 
-const fallbacks = parse(process.env.SMPP_STATUS_FALLBACKS ?? 'otxt01:0x1fff');
-const rejects = parse(process.env.SMPP_REJECT_CODES ?? 'otxt01:0x45');
+const fallbacks = parse(process.env.SMPP_STATUS_FALLBACKS ?? 'otxt01:0x1fff,otxt29:0x1fff');
+const rejects = parse(process.env.SMPP_REJECT_CODES ?? 'otxt01:0x45,otxt29:0x45');
 
 const isVendor = (s) => Number.isInteger(s) && s >= 0x400 && s <= 0x4ff;
 
@@ -50,7 +50,7 @@ const parseStat = (raw) => {
   }
   return out;
 };
-const rejectStats = parseStat(process.env.SMPP_REJECT_STAT ?? 'otxt01:UNDELIV');
+const rejectStats = parseStat(process.env.SMPP_REJECT_STAT ?? 'otxt01:UNDELIV,otxt29:UNDELIV');
 
 /** Receipt stat for an uncharged refusal on this bind (default REJECTD). */
 export function rejectStatFor(systemId, map = rejectStats) {

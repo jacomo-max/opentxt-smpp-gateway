@@ -4,8 +4,11 @@
     "builder": "NIXPACKS"
   },
   "deploy": {
-    "startCommand": "npm start",
+    "startCommand": "node src/index.js",
     "restartPolicyType": "ALWAYS",
-    "healthcheckPath": "/health"
+    "healthcheckPath": "/health",
+    "overlapSeconds": 30,
+    "drainingSeconds": 30,
+    "healthcheckTimeout": 120
   }
 }

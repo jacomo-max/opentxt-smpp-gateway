@@ -14,7 +14,7 @@ const api=http.createServer(async(req,res)=>{
   }else{res.end('{}');}
 });
 await new Promise(r=>api.listen(18082,'127.0.0.1',r));
-const env={...process.env,SMPP_ACCOUNTS:JSON.stringify([{system_id:'OTXT04',password:'testonly',api_key:'otxt_test'},{system_id:'OTXT06',password:'testonly',api_key:'otxt_test'}]),GATEWAY_WEBHOOK_TOKEN:'test-only',OPENTXT_API_BASE_URL:'http://127.0.0.1:18082',SMPP_PORT:'12775',PORT:'18083',SUBMIT_ACK_MS:'100'};
+const env={...process.env,SMPP_ACCOUNTS:JSON.stringify([{system_id:'OTXT04',password:'testonly',api_key:'otxt_test'},{system_id:'OTXT06',password:'testonly',api_key:'otxt_test'}]),GATEWAY_WEBHOOK_TOKEN:'test-only',OPENTXT_API_BASE_URL:'http://127.0.0.1:18082',SMPP_PORT:'12775',PORT:'18083',SUBMIT_ACK_MS:'100',DEFAULT_TPS:'5000',MAX_IN_FLIGHT:'5000'};
 const child=spawn(process.execPath,['src/index.js'],{cwd:new URL("..", import.meta.url),env,stdio:['ignore','pipe','pipe']});
 let logs='';child.stdout.on('data',x=>logs+=x);child.stderr.on('data',x=>logs+=x);
 await new Promise((resolve,reject)=>{let n=0;const t=setInterval(()=>{if(logs.includes('listening on :12775')){clearInterval(t);resolve();}else if(++n>100){clearInterval(t);reject(Error('gateway startup failed'));}},50);});

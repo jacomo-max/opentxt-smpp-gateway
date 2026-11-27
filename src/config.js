@@ -80,6 +80,13 @@ export const config = {
   // serves the web app for GET requests).
   feedBaseUrl: (process.env.FEED_BASE_URL || 'https://ygouapgxpzeztipvpidn.supabase.co/functions/v1').replace(/\/$/, ''),
   guardDeltaMs: Number(process.env.GUARD_DELTA_MS || 60_000),
+  // Round 38b batched accept: logins listed here hand texts over in groups.
+  // Default none. Backend switch api_keys.accept_batched must also be ON.
+  acceptBatchSystems: (process.env.ACCEPT_BATCH_SYSTEMS ?? 'none').toLowerCase().split(',').map((s) => s.trim()).filter((s) => s && s !== 'none'),
+  acceptBatchWindowMs: Math.min(50, Math.max(5, Number(process.env.ACCEPT_BATCH_WINDOW_MS || 30))),
+  blockCacheSystems: (process.env.BLOCK_CACHE_SYSTEMS ?? 'none').toLowerCase().split(',').map((s) => s.trim()).filter((s) => s && s !== 'none'),
+  blockCacheTtlMs: Math.min(10000, Math.max(500, Number(process.env.BLOCK_CACHE_TTL_MS || 2000))),
+  acceptBatchMax: Math.min(25, Math.max(2, Number(process.env.ACCEPT_BATCH_MAX || 25))),
   guardStaleMs: Number(process.env.GUARD_STALE_MS || 15 * 60_000),
   guardFullRefreshMs: Number(process.env.GUARD_FULL_REFRESH_MS || 24 * 3600_000),
 };

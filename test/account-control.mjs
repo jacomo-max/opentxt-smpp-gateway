@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import { accountControl } from '../src/account-control.js';
+const sink = { system_id: 'OTXTLT1', password: 'testonly', api_key: 'otxt_test', tps: 250 };
+assert.equal(accountControl({ accounts: [sink] }).accounts[0].systemId, 'OTXTLT1');
+assert.deepEqual(accountControl({ remove: ['OTXT23'] }).remove, ['OTXT23']);
+assert.deepEqual(accountControl({ remove: ['OTXTLT1'] }).remove, ['OTXTLT1']);
+assert.throws(() => accountControl({ accounts: [{ ...sink, system_id: 'OTXT01' }] }));
+assert.throws(() => accountControl({ remove: ['OTXT01'] }));
+assert.throws(() => accountControl({ accounts: [{ ...sink, password: 'toolongpassword' }] }));
+console.log('PASS: sink-only live loading and owner-approved AE removal; other customer logins cannot be changed');

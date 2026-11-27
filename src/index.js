@@ -1,3 +1,4 @@
+import { blockCache } from './opentxt-client.js';
 import { receiptFieldsFor } from './receipt-categories.js';
 import { refusalStatusFor, rejectCodeFor, rejectStatFor, errField, networkErrorTlv } from './receipt-codes.js';
 import http from 'node:http';
@@ -5,11 +6,13 @@ import crypto from 'node:crypto';
 import smpp from 'smpp';
 import { config } from './config.js';
 import fs from 'node:fs';
-import { strictSubmitFor, submitFailureStatus, queuedSubmitFor } from './submit-policy.js';
+import { strictSubmitFor, submitFailureStatus, queuedSubmitFor, transitDeadlineFor } from './submit-policy.js';
 import { RateLimiter } from './rate-limiter.js';
-import { sendSms, storeMessageMap, lookupMessageMap, edgeRegionStats } from './opentxt-client.js';
+import { sendSms, storeMessageMap, lookupMessageMap, edgeRegionStats, batchStats } from './opentxt-client.js';
 import { RecipientGuard, REFUSAL } from './recipient-guard.js';
 import { SubmitQueue } from './submit-queue.js';
+import { entryFromMap, receiptIdsFor, normalizeExtraIds } from './part-ids.js';
+import { accountControl } from './account-control.js';
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
@@ -56,6 +59,9 @@ function queueDurableMap(openTxtId, entry) {
     source_addr: entry.sourceAddr || null,
     submit_session_id: entry.submitSessionId || null,
     registered_delivery: entry.registeredDelivery ?? 0,
+    // Long texts: every other part's ID, so its receipt survives restarts and replays.
+    ...(normalizeExtraIds(entry.extraSmppIds, entry.smppMessageId).length
+      ? { extra_smpp_message_ids: normalizeExtraIds(entry.extraSmppIds, entry.smppMessageId) } : {}),
   });
   if (q.rows.length >= MAP_FLUSH_MAX) return flushDurableMap(entry.systemId);
   if (!q.timer) {
@@ -112,16 +118,7 @@ async function resolveEntry(openTxtId, systemIdHint = null, providedMap = null) 
   if (providedMap?.smpp_message_id && providedMap.system_id && binds.has(String(providedMap.system_id))) {
     const systemId = String(providedMap.system_id);
     const state = binds.get(systemId);
-    const entry = {
-      systemId,
-      smppMessageId: providedMap.smpp_message_id,
-      to: providedMap.to_phone,
-      sourceAddr: providedMap.source_addr || '',
-      submitSessionId: providedMap.submit_session_id || null,
-      registeredDelivery: Number(providedMap.registered_delivery || 0),
-      apiKey: state.account.apiKey,
-      at: Date.now(),
-    };
+    const entry = entryFromMap(providedMap, systemId, state.account.apiKey);
     messageIndex.set(openTxtId, entry);
     return entry;
   }
@@ -137,16 +134,7 @@ async function resolveEntry(openTxtId, systemIdHint = null, providedMap = null) 
   for (const [systemId, state] of candidates) {
     const row = await lookupMessageMap({ apiKey: state.account.apiKey, requestId: openTxtId });
     if (!row) continue;
-    const entry = {
-      systemId,
-      smppMessageId: row.smpp_message_id,
-      to: row.to_phone,
-      sourceAddr: row.source_addr || '',
-      submitSessionId: row.submit_session_id || null,
-      registeredDelivery: Number(row.registered_delivery || 0),
-      apiKey: state.account.apiKey,
-      at: Date.now(),
-    };
+    const entry = entryFromMap(row, systemId, state.account.apiKey);
     messageIndex.set(openTxtId, entry);
     log(`[map] recovered mapping for ${openTxtId} from durable store (${systemId})`);
     return entry;
@@ -423,6 +411,8 @@ async function deliverQueued(item) {
     sourceAddr: item.sourceAddr,
     registeredDelivery: item.registeredDelivery,
     sessionId: item.submitSessionId,
+    extraSmppIds: entry.extraSmppIds,
+    systemId: item.systemId,
   });
   if (result.ok) {
     rememberMessage(result.id, {
@@ -561,12 +551,13 @@ const server = smpp.createServer({ debug: config.logLevel === 'debug' }, (sessio
     let pendingPartResponses = [];
     let extraSmppIds = [];
     let finalMessage = message;
+    let transitReceivedAt = Date.now();
     const part = concatInfo(pdu, shortMessageBuffer(pdu));
     if (part && part.total > 1 && part.seq >= 1 && part.seq <= part.total) {
       const key = `${bound.systemId}|${pdu.source_addr || ''}|${to}|${part.ref}|${part.total}`;
       let group = partGroups.get(key);
       if (!group) {
-        group = { parts: new Map(), ids: [], registeredDelivery: 0, session, systemId: bound.systemId, to, sourceAddr: String(pdu.source_addr || ''), submitSessionId: session.otxtSessionId };
+        group = { receivedAt: transitReceivedAt, parts: new Map(), ids: [], registeredDelivery: 0, session, systemId: bound.systemId, to, sourceAddr: String(pdu.source_addr || ''), submitSessionId: session.otxtSessionId };
         if (strictSubmit) group.pendingResponses = [];
         group.timer = setTimeout(() => expirePartGroup(key), strictSubmit ? STRICT_PART_WAIT_MS : PART_WAIT_MS);
         group.timer.unref?.();
@@ -581,6 +572,7 @@ const server = smpp.createServer({ debug: config.logLevel === 'debug' }, (sessio
         if (group.pendingResponses) return;
         return session.send(pdu.response({ message_id: partId }));
       }
+      transitReceivedAt = group.receivedAt;
       if (group.pendingResponses) pendingPartResponses = group.pendingResponses;
       clearTimeout(group.timer);
       partGroups.delete(key);
@@ -656,7 +648,7 @@ const server = smpp.createServer({ debug: config.logLevel === 'debug' }, (sessio
         log(`[smpp] ${bound.systemId} submit_sm_resp send error: ${e?.message || e}`);
       }
     };
-    const startedAt = Date.now();
+    const startedAt = transitDeadlineFor(bound.systemId, transitReceivedAt) ? transitReceivedAt : Date.now();
     const ackTimer = strictSubmit ? null : setTimeout(() => {
       log(`[smpp] ${bound.systemId} early ack ${smppMessageId} after ${config.submitAckMs}ms (backend slow)`);
       respond({ message_id: smppMessageId });
@@ -672,15 +664,18 @@ const server = smpp.createServer({ debug: config.logLevel === 'debug' }, (sessio
         message: finalMessage,
         idempotencyKey: `smpp_${bound.systemId}_${smppMessageId}`,
         receivedAt: startedAt,
+        deadlineAt: transitDeadlineFor(bound.systemId, startedAt),
         sourceAddr: submitEntry.sourceAddr,
         registeredDelivery: submitEntry.registeredDelivery,
         sessionId: submitEntry.submitSessionId,
+        extraSmppIds: submitEntry.extraSmppIds,
+        systemId: bound.systemId,
       });
       const tookMs = Date.now() - startedAt;
       noteAccept(state, tookMs);
       if (tookMs > 3000) log(`[smpp] ${bound.systemId} slow accept ${smppMessageId} ${tookMs}ms`);
 
-      if (!result.ok && (result.error?.code === 'network_error' || Date.now() - startedAt > 60_000)) {
+      if (!transitDeadlineFor(bound.systemId, startedAt) && !result.ok && (result.error?.code === 'network_error' || Date.now() - startedAt > 60_000)) {
         // We stopped waiting, but the backend may still have admitted the text.
         // It records this message ID when it does, so ask before saying "failed".
         const admitted = await lookupMessageMap({ apiKey: bound.apiKey, smppMessageId }).catch(() => null);
@@ -778,7 +773,7 @@ server.listen(config.smppPort, () => log(`[smpp] listening on :${config.smppPort
 // ---------------------------------------------------------------------------
 async function sendDeliveryReceipt(entry, stateText, statusCode) {
   // A joined long text owes the customer one receipt per part they submitted.
-  const ids = [entry.smppMessageId, ...(entry.extraSmppIds || [])].filter(Boolean);
+  const ids = receiptIdsFor(entry);
   if (ids.length > 1) {
     const results = [];
     for (const id of ids) results.push(await sendOneReceipt({ ...entry, smppMessageId: id }, stateText, statusCode));
@@ -839,7 +834,7 @@ async function sendOneReceipt(entry, stateText, statusCode) {
     }
   });
   log(
-    `[webhook] DLR ${stateText} -> ${entry.systemId} session=${target.otxtSessionId || '?'} ` +
+    `[webhook] DLR ${stateText} -> ${entry.systemId} id=${entry.smppMessageId} session=${target.otxtSessionId || '?'} ` +
       `ack=${acknowledged ? 'ok' : 'missing'}`,
   );
   return acknowledged;
@@ -881,6 +876,9 @@ const httpServer = http.createServer((req, res) => {
       JSON.stringify({
         ok: true,
         receipt_account_hint: true,
+        every_part_receipts: true,
+        sink_live_account_control: true,
+        configured_accounts: [...config.accounts.keys()],
         smpp_port: config.smppPort,
         bound: [...binds.keys()],
         sessions: Object.fromEntries(
@@ -903,6 +901,72 @@ const httpServer = http.createServer((req, res) => {
         },
       }),
     );
+  }
+
+  // 44a: live number-block cache toggle per login (GET shows state). Config list is read per text.
+  if (url.pathname === `/block-cache/${config.webhookToken}`) {
+    if (req.method === 'GET') { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: true, systems: config.blockCacheSystems, stats: blockCache.stats })); return; }
+    let raw = '';
+    req.on('data', (c) => { raw += c; if (raw.length > 1000) req.destroy(); });
+    req.on('end', () => {
+      try {
+        const b = JSON.parse(raw || '{}');
+        if (typeof b.system_id !== 'string' || !/^[A-Za-z0-9_-]{1,16}$/.test(b.system_id) || typeof b.on !== 'boolean') throw new Error('refused');
+        const id = b.system_id.toLowerCase();
+        config.blockCacheSystems = config.blockCacheSystems.filter((s) => s !== id);
+        if (b.on) config.blockCacheSystems.push(id);
+        log(`[block-cache] ${b.system_id} ${b.on ? 'on' : 'off'}`);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, systems: config.blockCacheSystems, stats: blockCache.stats }));
+      } catch { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ ok: false })); }
+    });
+    return;
+  }
+
+  // Round 38b: live grouped hand-off toggle, sink login only (never a customer).
+  if (req.method === 'POST' && url.pathname === `/accept-batch/${config.webhookToken}`) {
+    let raw = '';
+    req.on('data', (c) => { raw += c; if (raw.length > 1000) req.destroy(); });
+    req.on('end', () => {
+      try {
+        const b = JSON.parse(raw || '{}');
+        if (b.system_id !== 'OTXTLT1' || typeof b.on !== 'boolean') throw new Error('refused');
+        const id = 'otxtlt1';
+        config.acceptBatchSystems = config.acceptBatchSystems.filter((s) => s !== id);
+        if (b.on) config.acceptBatchSystems.push(id);
+        log(`[accept-batch] OTXTLT1 ${b.on ? 'on' : 'off'}`);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, systems: config.acceptBatchSystems, stats: batchStats }));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false }));
+      }
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === `/accounts/${config.webhookToken}`) {
+    let raw = '';
+    req.on('data', (c) => { raw += c; if (raw.length > 16000) req.destroy(); });
+    req.on('end', () => {
+      try {
+        const update = accountControl(JSON.parse(raw || '{}'));
+        for (const id of update.remove) {
+          config.accounts.delete(id);
+          const state = binds.get(id);
+          if (state) for (const session of [...state.sessions]) session.close();
+          binds.delete(id);
+        }
+        for (const account of update.accounts) config.accounts.set(account.systemId, account);
+        log(`[accounts] loaded=${update.accounts.map((a) => a.systemId).join(',')} removed=${update.remove.join(',')}`);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, accounts: [...config.accounts.keys()] }));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'account update refused' }));
+      }
+    });
+    return;
   }
 
   if (req.method === 'POST' && url.pathname === `/webhook/${config.webhookToken}`) {
@@ -972,21 +1036,50 @@ if (submitQueue) {
   log(`[queue] hybrid mode armed for ${config.queuedSystems.join(', ')} (journal ${QUEUE_DIR}); active once the refusal lists load`);
 }
 
-process.on('SIGTERM', async () => {
-  log('shutting down: draining in-flight submits');
-  // Stop taking new binds, let every submit already accepted finish (and get
-  // its submit_sm_resp), persist the map, then exit. Capped at 25s.
+// Clean stop (50a). Railway sends SIGTERM to the old copy only after the new
+// copy passes /health (overlap), then allows drainingSeconds (30) before SIGKILL.
+// The service is started with `node src/index.js` directly so the signal reaches
+// this handler (under `npm start`, npm received it and the handler never ran).
+// Order: stop new binds -> send unbind (logout) to every login's sessions so the
+// customer reconnects to the new copy -> let every submit already received finish
+// and get its submit_sm_resp -> close sessions -> persist the map -> exit by ~27s.
+let shuttingDown = false;
+async function cleanShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const t0 = Date.now();
+  log(`shutting down (${signal}): no new binds, logging out every session, draining in-flight submits`);
   server.close();
   recipientGuard.stop();
   // Queued texts not yet started stay in the journal on the volume and are
   // replayed by the next process; let calls already running finish.
   if (submitQueue) submitQueue.paused = true;
-  const deadline = Date.now() + 25_000;
-  const inFlight = () => [...binds.values()].reduce((n, b) => n + (b.inFlight || 0), 0) + (submitQueue ? submitQueue.activeCount() : 0);
+  // Keep the login states: a session closing after its unbind must not hide
+  // submits that are still waiting for their answer.
+  const states = [...binds.values()];
+  const unbinds = [];
+  for (const [systemId, state] of binds.entries()) {
+    let n = 0;
+    for (const session of [...state.sessions]) {
+      n += 1;
+      unbinds.push(new Promise((resolve) => {
+        const done = setTimeout(resolve, 3000);
+        try { session.unbind(() => { clearTimeout(done); resolve(); }); } catch { clearTimeout(done); resolve(); }
+      }));
+    }
+    log(`[shutdown] ${systemId}: unbind sent to ${n} session(s)`);
+  }
+  await Promise.all(unbinds);
+  const deadline = t0 + 22_000;
+  const inFlight = () => states.reduce((n, b) => n + (b.inFlight || 0), 0) + (submitQueue ? submitQueue.activeCount() : 0);
   while (inFlight() > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  const left = inFlight();
+  for (const state of states) for (const session of [...state.sessions]) { try { session.close(); } catch { /* already closed */ } }
   submitQueue?.close();
   for (const systemId of mapQueues.keys()) await flushDurableMap(systemId);
-  log(`drained (in-flight left: ${inFlight()}), exiting`);
+  log(`drained in ${Date.now() - t0} ms (in-flight left: ${left}), exiting`);
   httpServer.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();
-});
+}
+process.on('SIGTERM', () => { cleanShutdown('SIGTERM'); });
+process.on('SIGINT', () => { cleanShutdown('SIGINT'); });

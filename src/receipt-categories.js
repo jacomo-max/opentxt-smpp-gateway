@@ -2,7 +2,7 @@
 // REJECTD is the internal pre-dispatch signal; UNDELIV means already dispatched.
 // Never infer an uncharged refusal from a missing carrier report.
 export function receiptFieldsFor(systemId, stateText, statusCode) {
-  if (String(systemId || '').toLowerCase() !== 'otxt01') {
+  if (!['otxt01', 'otxt29'].includes(String(systemId || '').toLowerCase())) { // OTXT29 = Lexico RR, same receipt shape
     return { stateText, statusCode, networkError: null };
   }
   if (stateText === 'REJECTD') {

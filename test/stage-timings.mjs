@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import * as st from '../src/stage-timings.js';
+st.record('A','db_call',10); st.record('A','db_call',30); st.record('A','db_call',-1); st.record('A','db_call',NaN);
+const s=st.snapshot(); assert.equal(s.A.db_call.n,2); assert.equal(s.A.db_call.avg,20); assert.equal(s.A.db_call.max,30);
+const off=st.trace('B',false); off.mark('x'); off.span('s','arrive','x'); assert.equal(st.snapshot().B,undefined);
+const on=st.trace('C',true); on.mark('x'); on.span('s','arrive','x'); assert.equal(st.snapshot().C.s.n,1);
+on.span('missing','nope','x'); assert.equal(st.snapshot().C.missing,undefined);
+let line=''; st.flush((l)=>{line=l}); assert.match(line,/stage_timings/); assert.deepEqual(st.snapshot(),{});
+for(let i=0;i<3000;i++) st.record('D','x',1); assert.equal(st.snapshot().D.x.n,2000);
+console.log('stage-timings ok');

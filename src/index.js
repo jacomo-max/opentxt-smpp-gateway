@@ -13,6 +13,7 @@ import { RecipientGuard, REFUSAL } from './recipient-guard.js';
 import { SubmitQueue } from './submit-queue.js';
 import { entryFromMap, receiptIdsFor, normalizeExtraIds } from './part-ids.js';
 import { accountControl } from './account-control.js';
+import * as stageTimings from './stage-timings.js';
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
@@ -508,6 +509,7 @@ const server = smpp.createServer({ debug: config.logLevel === 'debug' }, (sessio
     if (!state) {
       return session.send(pdu.response({ command_status: smpp.ESME_RINVBNDSTS }));
     }
+    const tr = stageTimings.trace(bound.systemId);
     const to = e164(pdu.destination_addr);
     const message = decodeShortMessage(pdu).trim();
     const dataCoding = Number(pdu.data_coding || 0);
@@ -603,6 +605,7 @@ const server = smpp.createServer({ debug: config.logLevel === 'debug' }, (sessio
         return session.send(pdu.response({ command_status: smpp.ESME_RSYSERR }));
       }
       noteAccept(state, 0);
+      tr.mark('wire'); tr.span('queued_enqueue_to_wire', 'arrive', 'wire');
       if (pendingPartResponses.length) {
         for (const item of pendingPartResponses) {
           try { item.session.send(item.pdu.response({ message_id: item.partId })); } catch {}
@@ -636,6 +639,7 @@ const server = smpp.createServer({ debug: config.logLevel === 'debug' }, (sessio
       if (responded) return;
       responded = true;
       clearTimeout(ackTimer);
+      tr.mark('wire'); tr.span('arrive_to_wire', 'arrive', 'wire'); tr.span('db_end_to_wire', 'db_end', 'wire');
       try {
         if (pendingPartResponses.length) {
           for (const item of pendingPartResponses) {
@@ -656,7 +660,9 @@ const server = smpp.createServer({ debug: config.logLevel === 'debug' }, (sessio
     ackTimer?.unref?.();
 
     try {
+      tr.mark('wait_start');
       await state.limiter.take();
+      tr.mark('db_start'); tr.span('limiter_wait', 'wait_start', 'db_start'); tr.span('arrive_to_db_start', 'arrive', 'db_start');
       const result = await sendSms({
         apiKey: bound.apiKey,
         strictSubmit,
@@ -671,6 +677,7 @@ const server = smpp.createServer({ debug: config.logLevel === 'debug' }, (sessio
         extraSmppIds: submitEntry.extraSmppIds,
         systemId: bound.systemId,
       });
+      tr.mark('db_end'); tr.span('db_call', 'db_start', 'db_end');
       const tookMs = Date.now() - startedAt;
       noteAccept(state, tookMs);
       if (tookMs > 3000) log(`[smpp] ${bound.systemId} slow accept ${smppMessageId} ${tookMs}ms`);
@@ -987,6 +994,7 @@ const httpServer = http.createServer((req, res) => {
       const eventType = payload.event_type || 'delivered';
       try {
         if (eventType === 'delivered' || eventType === 'failed') {
+          const rt = stageTimings.trace(payload.smpp_system_id_hint || 'receipt');
           const entry = await resolveEntry(payload.id, payload.smpp_system_id_hint, payload.smpp_map);
           if (!entry) {
             log(`[webhook] no mapping for message ${payload.id} (${eventType})`);
@@ -997,11 +1005,13 @@ const httpServer = http.createServer((req, res) => {
           // Uncharged failure (refused before sending) on a bind with an agreed
           // reject code: REJECTD with that code. Charged failures stay UNDELIV.
           const unchargedReject = eventType === 'failed' && payload.charged === false && rejectCodeFor(entry.systemId) != null;
+          rt.mark('resolved'); rt.span('receipt_map_lookup', 'arrive', 'resolved');
           const acknowledged = await sendDeliveryReceipt(
             entry,
             eventType === 'delivered' ? 'DELIVRD' : (unchargedReject ? 'REJECTD' : 'UNDELIV'),
             eventType === 'delivered' ? '000' : '001',
           );
+          rt.mark('acked'); rt.span(acknowledged ? 'receipt_deliver_to_ack' : 'receipt_deliver_unacked', 'resolved', 'acked');
           if (!acknowledged) {
             res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '5' });
             res.end(JSON.stringify({ ok: false, retryable: true, error: 'deliver_sm not acknowledged' }));
@@ -1028,6 +1038,7 @@ const httpServer = http.createServer((req, res) => {
   res.writeHead(404).end('not found');
 });
 
+stageTimings.start(log);
 httpServer.listen(config.httpPort, () => log(`[http] listening on :${config.httpPort}`));
 
 if (submitQueue) {

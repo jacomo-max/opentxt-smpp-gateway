@@ -847,30 +847,92 @@ async function sendOneReceipt(entry, stateText, statusCode) {
   return acknowledged;
 }
 
-function sendMoMessage(systemId, from, to, message) {
-  // Same rule as receipts: one copy of an inbound message, not one per session.
+// How long a customer has to confirm (deliver_sm_resp) an inbound reply.
+const MO_ACK_MS = Number(process.env.MO_ACK_MS || 10_000);
+let moConcatRef = Math.floor(Math.random() * 256);
+
+// Split a reply into what fits one SMS each, in the encoding the text needs:
+// one part when it fits (160 GSM / 140 bytes otherwise), else standard
+// concatenated parts (153 GSM / 134 bytes). Never cuts a character in half.
+function moParts(message) {
+  const text = String(message ?? '');
+  const encoding = smpp.encodings.detect(text) || 'UCS2';
+  const size = (ch) => (encoding === 'UCS2' ? ch.length * 2 : encoding === 'ASCII' ? smpp.encodings.ASCII.encode(ch).length : 1);
+  const chars = Array.from(text);
+  const total = chars.reduce((n, ch) => n + size(ch), 0);
+  const single = encoding === 'ASCII' ? 160 : 140;
+  if (total <= single) return { encoding, parts: [text] };
+  const limit = encoding === 'ASCII' ? 153 : 134;
+  const parts = [];
+  let cur = '', used = 0;
+  for (const ch of chars) {
+    const n = size(ch);
+    if (used + n > limit) { parts.push(cur); cur = ''; used = 0; }
+    cur += ch; used += n;
+  }
+  if (cur) parts.push(cur);
+  // 255 parts is the format's ceiling (~39,000 characters); never reached by a real reply.
+  return { encoding, parts: parts.slice(0, 255) };
+}
+
+function sendMoPart(target, fields) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), MO_ACK_MS);
+    timer.unref?.();
+    try {
+      target.deliver_sm(fields, (pdu) => finish(Number(pdu?.command_status ?? -1) === 0));
+    } catch (error) {
+      log(`[webhook] inbound send error: ${error?.message || error}`);
+      finish(false);
+    }
+  });
+}
+
+// One copy of an inbound message to ONE session of the owning account (same
+// rule as receipts). Resolves true only when the customer confirmed every part;
+// anything else is answered as retryable so the backend sends it again.
+async function sendMoMessage(systemId, from, to, message) {
   const target = pickReceiveSession(systemId, null, null);
   if (!target) return false;
-  {
-    target.deliver_sm(
-      {
-        source_addr: String(from || '').replace('+', ''),
-        destination_addr: String(to || '').replace('+', ''),
-        short_message: message || '',
-      },
-      () => {},
-    );
+  const { encoding, parts } = moParts(message);
+  const base = {
+    source_addr: String(from || '').replace('+', ''),
+    destination_addr: String(to || '').replace('+', ''),
+  };
+  if (parts.length === 1) return sendMoPart(target, { ...base, short_message: parts[0] });
+  moConcatRef = (moConcatRef + 1) % 256;
+  const ref = moConcatRef;
+  for (let i = 0; i < parts.length; i++) {
+    const ok = await sendMoPart(target, {
+      ...base,
+      data_coding: smpp.consts.ENCODING[encoding],
+      short_message: { udh: Buffer.from([0x05, 0x00, 0x03, ref, parts.length, i + 1]), message: parts[i] },
+    });
+    if (!ok) return false;
   }
   return true;
 }
 
 async function findSystemIdForApiKeyEvent(payload) {
-  // Prefer the mapping we stored at submit time, then the durable store
+  // A reply or STOP belongs to the account that sent the text. The backend
+  // names that account's login on this token-gated path; replies have no
+  // message mapping of their own, so without this they could not be routed.
+  const hint = payload.smpp_system_id_hint && String(payload.smpp_system_id_hint);
+  if (hint && config.accounts.has(hint)) return hint;
+  // Otherwise the mapping we stored at submit time, then the durable store
   // (replies to texts that were held and replayed carry the replayed id).
   const known = payload.id && (await resolveEntry(payload.id, payload.smpp_system_id_hint, payload.smpp_map));
   if (known) return known.systemId;
-  // Single-account gateways: fall back to the only bind.
-  if (binds.size === 1) return [...binds.keys()][0];
+  // A gateway set up for one account only: it can belong to nobody else.
+  // (With several accounts a reply is never guessed onto whoever is connected.)
+  if (!hint && config.accounts.size === 1 && binds.size === 1) return [...binds.keys()][0];
   return null;
 }
 
@@ -884,6 +946,7 @@ const httpServer = http.createServer((req, res) => {
         ok: true,
         receipt_account_hint: true,
         every_part_receipts: true,
+        inbound_replies_confirmed: true,
         sink_live_account_control: true,
         configured_accounts: [...config.accounts.keys()],
         smpp_port: config.smppPort,
@@ -1019,10 +1082,16 @@ const httpServer = http.createServer((req, res) => {
           }
         } else if (eventType === 'inbound_reply' || eventType === 'opt_out') {
           const systemId = await findSystemIdForApiKeyEvent(payload);
-          if (systemId) {
-            sendMoMessage(systemId, payload.from || payload.to_phone, payload.to || payload.from_phone, payload.message || payload.body);
-          } else {
-            log('[webhook] inbound event with no bound session to route to');
+          const confirmed = systemId
+            ? await sendMoMessage(systemId, payload.from || payload.to_phone, payload.to || payload.from_phone, payload.message || payload.body)
+            : false;
+          log(`[webhook] ${eventType} -> ${systemId || 'no account'} id=${payload.id || '?'} ack=${confirmed ? 'ok' : 'missing'}`);
+          if (!confirmed) {
+            // Not confirmed by the customer (no connection, no answer, or refused):
+            // say so, so the backend retries instead of recording it as delivered.
+            res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '5' });
+            res.end(JSON.stringify({ ok: false, retryable: true, error: systemId ? 'deliver_sm not acknowledged' : 'no account to route this reply to' }));
+            return;
           }
         }
       } catch (e) {

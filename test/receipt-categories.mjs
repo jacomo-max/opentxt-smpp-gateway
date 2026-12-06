@@ -6,7 +6,7 @@ import {receiptFieldsFor} from '../src/receipt-categories.js';
 import {rejectCodeFor,rejectStatFor,errField,networkErrorTlv} from '../src/receipt-codes.js';
 const source=fs.readFileSync(new URL('../src/index.js',import.meta.url),'utf8');
 const start=source.indexOf('async function sendOneReceipt(');
-const end=source.indexOf('\nfunction sendMoMessage',start);
+const end=source.indexOf('\n// How long a customer has to confirm (deliver_sm_resp) an inbound reply.',start);
 assert.ok(start>0 && end>start);
 let captured=[];
 const context=vm.createContext({receiptFieldsFor,rejectCodeFor,rejectStatFor,errField,networkErrorTlv,Date,Promise,setTimeout,clearTimeout,log:()=>{},pickReceiveSession:()=>({otxtSessionId:'test',deliver_sm(fields,cb){const pdu=new smpp.PDU('deliver_sm',fields);captured.push(smpp.PDU.fromBuffer(pdu.toBuffer()));cb({command_status:0});}})});

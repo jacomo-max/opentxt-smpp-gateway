@@ -57,5 +57,23 @@ export function rejectStatFor(systemId, map = rejectStats) {
   return map.get(String(systemId || '').toLowerCase()) ?? 'REJECTD';
 }
 
+// SMPP_REASON_CODE_BINDS "smsedge": failed receipts on these binds carry a per-reason
+//   code in the receipt text (err:NNN, decimal) instead of the single err:001. The
+//   backend sends the code as reason_code. stat stays UNDELIV; no extra TLV. Other
+//   binds are unchanged. Smsedge asked for this Dec 7 2026.
+const reasonBinds = new Set(
+  String(process.env.SMPP_REASON_CODE_BINDS ?? 'smsedge').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
+);
+
+/** Per-reason receipt code for this bind (1-999), or null (legacy err:001). */
+export function reasonCodeFor(systemId, reasonCode, set = reasonBinds) {
+  const n = Number(reasonCode);
+  if (!set.has(String(systemId || '').toLowerCase())) return null;
+  return Number.isInteger(n) && n >= 1 && n <= 999 ? n : null;
+}
+
+/** Receipt text err field for a reason code: 3 decimal digits (002). */
+export const reasonErrField = (n) => String(n).padStart(3, '0');
+
 export const _parse = parse;
 export const _parseStat = parseStat;

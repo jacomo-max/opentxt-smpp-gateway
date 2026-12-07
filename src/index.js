@@ -1,6 +1,6 @@
 import { blockCache } from './opentxt-client.js';
 import { receiptFieldsFor } from './receipt-categories.js';
-import { refusalStatusFor, rejectCodeFor, rejectStatFor, errField, networkErrorTlv } from './receipt-codes.js';
+import { refusalStatusFor, rejectCodeFor, rejectStatFor, errField, networkErrorTlv, reasonCodeFor, reasonErrField } from './receipt-codes.js';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import smpp from 'smpp';
@@ -1068,11 +1068,13 @@ const httpServer = http.createServer((req, res) => {
           // Uncharged failure (refused before sending) on a bind with an agreed
           // reject code: REJECTD with that code. Charged failures stay UNDELIV.
           const unchargedReject = eventType === 'failed' && payload.charged === false && rejectCodeFor(entry.systemId) != null;
+          // Binds that asked for per-reason codes get the backend's reason_code as err:NNN.
+          const reason = eventType === 'failed' ? reasonCodeFor(entry.systemId, payload.reason_code) : null;
           rt.mark('resolved'); rt.span('receipt_map_lookup', 'arrive', 'resolved');
           const acknowledged = await sendDeliveryReceipt(
             entry,
             eventType === 'delivered' ? 'DELIVRD' : (unchargedReject ? 'REJECTD' : 'UNDELIV'),
-            eventType === 'delivered' ? '000' : '001',
+            eventType === 'delivered' ? '000' : (reason ? reasonErrField(reason) : '001'),
           );
           rt.mark('acked'); rt.span(acknowledged ? 'receipt_deliver_to_ack' : 'receipt_deliver_unacked', 'resolved', 'acked');
           if (!acknowledged) {

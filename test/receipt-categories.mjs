@@ -18,3 +18,16 @@ for(const [system,state,code,expected,tlv] of [['OTXT01','REJECTD','001','8191',
  assert.equal(p.message_state,state==='DELIVRD'?2:(state==='REJECTD'?8:5));
 }
 console.log('PASS: actual sendOneReceipt serializes both Lexico categories and preserves delivered/other-account receipts');
+
+// Dec 14 2026: Lexico charged failures carry the decimal reason code.
+{
+  const { receiptFieldsFor: f } = await import('../src/receipt-categories.js');
+  const a = f('OTXT01', 'UNDELIV', '008');
+  if (a.statusCode !== '008' || a.networkError[2] !== 8 || a.networkError[0] !== 3) throw new Error('reason 008');
+  const b = f('otxt29', 'UNDELIV', '001');
+  if (b.statusCode !== '000' || b.networkError[2] !== 0) throw new Error('legacy 001 -> 000');
+  const c = f('OTXT01', 'REJECTD', '001');
+  if (c.statusCode !== '8191') throw new Error('rejectd unchanged');
+  const d = f('otxt04', 'UNDELIV', '008');
+  if (d.statusCode !== '008' || d.networkError !== null) throw new Error('other binds unchanged');
+}

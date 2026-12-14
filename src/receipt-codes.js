@@ -60,9 +60,10 @@ export function rejectStatFor(systemId, map = rejectStats) {
 // SMPP_REASON_CODE_BINDS "smsedge": failed receipts on these binds carry a per-reason
 //   code in the receipt text (err:NNN, decimal) instead of the single err:001. The
 //   backend sends the code as reason_code. stat stays UNDELIV; no extra TLV. Other
-//   binds are unchanged. Smsedge asked for this Dec 7 2026.
+//   binds are unchanged. Smsedge asked Dec 7 2026 (not enabled until her notice goes out);
+//   Lexico (OTXT01 + OTXT29) asked and was enabled Dec 14 2026 (owner approved).
 const reasonBinds = new Set(
-  String(process.env.SMPP_REASON_CODE_BINDS ?? 'smsedge').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
+  String(process.env.SMPP_REASON_CODE_BINDS ?? 'otxt01,otxt29').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
 );
 
 /** Per-reason receipt code for this bind (1-999), or null (legacy err:001). */

@@ -9,7 +9,10 @@ export function receiptFieldsFor(systemId, stateText, statusCode) {
     return { stateText: 'REJECTD', statusCode: '8191', networkError: Buffer.from([3, 31, 255]) };
   }
   if (stateText === 'UNDELIV') {
-    return { stateText, statusCode: '000', networkError: Buffer.from([3, 0, 0]) };
+    // Charged failure. Per-reason code (Dec 14 2026, Lexico asked): err:NNN decimal and
+    // the same number in network_error_code; no code -> legacy err:000 + 0x0000.
+    const n = /^\d{3}$/.test(String(statusCode)) && statusCode !== '001' ? Number(statusCode) : 0;
+    return { stateText, statusCode: n ? String(n).padStart(3, '0') : '000', networkError: Buffer.from([3, (n >> 8) & 255, n & 255]) };
   }
   return { stateText, statusCode, networkError: null };
 }

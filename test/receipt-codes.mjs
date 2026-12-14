@@ -24,6 +24,8 @@ assert.equal(reasonCodeFor('OTXT01', 2, rb), null);
 for (const bad of [undefined, null, '', 0, -1, 1000, 1.5, 'abc']) assert.equal(reasonCodeFor('smsedge', bad, rb), null);
 assert.equal(reasonErrField(2), '002');
 assert.equal(reasonErrField(13), '013');
-assert.equal(reasonCodeFor('smsedge', 5), 5); // default list includes smsedge
+assert.equal(reasonCodeFor('otxt01', 5), 5); // default list: Lexico OTXT01 + OTXT29
+assert.equal(reasonCodeFor('OTXT29', 8), 8);
+assert.equal(reasonCodeFor('smsedge', 5), null); // Smsedge waits for her notice
 assert.equal(reasonCodeFor('otxt04', 5), null);
 console.log('receipt-codes ok');
